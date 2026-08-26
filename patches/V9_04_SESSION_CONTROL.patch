@@ -1,0 +1,139 @@
+--- LuxAMR_ClusterDelta_OrderFlow_Pro_V9_3_DIAGNOSTIC.mq5
++++ LuxAMR_ClusterDelta_OrderFlow_Pro_V9_4_SESSION_CONTROL.mq5
+@@
+-//|        LuxAMR ClusterDelta OrderFlow Pro V9.03                   |
++//|        LuxAMR ClusterDelta OrderFlow Pro V9.04                   |
+@@
+-#property version   "9.03"
++#property version   "9.04"
+@@
+ input bool   OnePositionPerSymbol = true;
+ input bool   OneEntryPerSetupBar = true;
++
++input group "--- Session / Kill Zone Control ---"
++input bool   UseKillZoneFilter = true;       // false = trade all day
++input bool   UseLondonKillZone = true;       // Baghdad-time London window
++input bool   UseNewYorkKillZone = true;      // NY cash-open window, DST-aware
++input int    LondonStartHourBaghdad = 10;
++input int    LondonStartMinuteBaghdad = 0;
++input int    LondonEndHourBaghdad = 13;
++input int    LondonEndMinuteBaghdad = 0;
++input bool   AutoNewYorkDST = true;
++input int    NYSummerStartHourBaghdad = 16;  // 09:30 New York during EDT
++input int    NYSummerStartMinuteBaghdad = 30;
++input int    NYWinterStartHourBaghdad = 17;  // 09:30 New York during EST
++input int    NYWinterStartMinuteBaghdad = 30;
++input int    NewYorkKillZoneMinutes = 60;
+@@
+-string EA_ORDER_COMMENT = "LuxAMR-CD-OF-Pro-V9.3";
++string EA_ORDER_COMMENT = "LuxAMR-CD-OF-Pro-V9.4";
+@@
++//====================================================================
++// SESSION / KILL ZONE
++// Uses GMT, then converts to fixed Baghdad UTC+3. New York cash-open
++// shifts automatically between 16:30 and 17:30 Baghdad with US DST.
++//====================================================================
++int MinutesOfDay(const datetime t)
++{
++   MqlDateTime md; TimeToStruct(t,md);
++   return md.hour*60+md.min;
++}
++
++bool MinuteInWindow(const int nowMin,const int startMin,const int endMin)
++{
++   if(startMin==endMin) return false;
++   if(startMin<endMin) return (nowMin>=startMin && nowMin<endMin);
++   return (nowMin>=startMin || nowMin<endMin);
++}
++
++datetime MakeUTC(const int y,const int mon,const int day,const int hour,const int minute)
++{
++   MqlDateTime md={0};
++   md.year=y; md.mon=mon; md.day=day; md.hour=hour; md.min=minute; md.sec=0;
++   return StructToTime(md);
++}
++
++int DayOfWeekUTC(const int y,const int mon,const int day)
++{
++   MqlDateTime md; TimeToStruct(MakeUTC(y,mon,day,0,0),md);
++   return md.day_of_week;
++}
++
++int NthSundayOfMonth(const int y,const int mon,const int nth)
++{
++   int dow1=DayOfWeekUTC(y,mon,1);
++   int firstSunday=1+((7-dow1)%7);
++   return firstSunday+(nth-1)*7;
++}
++
++bool IsNewYorkDST_UTC(const datetime utcNow)
++{
++   MqlDateTime md; TimeToStruct(utcNow,md);
++   int secondSundayMarch=NthSundayOfMonth(md.year,3,2);
++   int firstSundayNovember=NthSundayOfMonth(md.year,11,1);
++   datetime dstStart=MakeUTC(md.year,3,secondSundayMarch,7,0);
++   datetime dstEnd  =MakeUTC(md.year,11,firstSundayNovember,6,0);
++   return (utcNow>=dstStart && utcNow<dstEnd);
++}
++
++bool InConfiguredKillZone(string &why)
++{
++   if(!UseKillZoneFilter)
++   {
++      why="KILL ZONE FILTER OFF (ALL DAY)";
++      return true;
++   }
++
++   datetime utcNow=TimeGMT();
++   datetime baghdadNow=utcNow+3*60*60;
++   int nowMin=MinutesOfDay(baghdadNow);
++
++   bool london=false,ny=false;
++   int londonStart=LondonStartHourBaghdad*60+LondonStartMinuteBaghdad;
++   int londonEnd=LondonEndHourBaghdad*60+LondonEndMinuteBaghdad;
++   if(UseLondonKillZone) london=MinuteInWindow(nowMin,londonStart,londonEnd);
++
++   bool nyDst=(AutoNewYorkDST ? IsNewYorkDST_UTC(utcNow) : true);
++   int nyStart=(nyDst ? NYSummerStartHourBaghdad*60+NYSummerStartMinuteBaghdad
++                       : NYWinterStartHourBaghdad*60+NYWinterStartMinuteBaghdad);
++   int kzMinutes=NewYorkKillZoneMinutes;
++   if(kzMinutes<1) kzMinutes=1;
++   int nyEnd=(nyStart+kzMinutes)%(24*60);
++   if(UseNewYorkKillZone) ny=MinuteInWindow(nowMin,nyStart,nyEnd);
++
++   if(london || ny)
++   {
++      why=StringFormat("IN KILL ZONE | Baghdad %02d:%02d | London=%s NY=%s DST=%s",
++                       nowMin/60,nowMin%60,(london?"ON":"OFF"),(ny?"ON":"OFF"),(nyDst?"EDT":"EST"));
++      return true;
++   }
++
++   why=StringFormat("OUTSIDE KILL ZONE | Baghdad %02d:%02d | London %02d:%02d-%02d:%02d | NY %02d:%02d +%dmin (%s)",
++                    nowMin/60,nowMin%60,
++                    LondonStartHourBaghdad,LondonStartMinuteBaghdad,LondonEndHourBaghdad,LondonEndMinuteBaghdad,
++                    nyStart/60,nyStart%60,kzMinutes,(nyDst?"EDT":"EST"));
++   return false;
++}
+@@
+    if(tradeMode==SYMBOL_TRADE_MODE_DISABLED)
+    {
+       EntryDiag(idx,"SYMBOL TRADING DISABLED");
+       return;
+    }
++
++   string sessionWhy="";
++   if(!InConfiguredKillZone(sessionWhy))
++   {
++      EntryDiag(idx,sessionWhy);
++      return;
++   }
+@@
+-   Print("[INIT SUMMARY] LuxAMR V9.03 | TF=",EnumToString(SignalTF),
++   Print("[INIT SUMMARY] LuxAMR V9.04 | TF=",EnumToString(SignalTF),
+          " | symbols=",n," | CD handles=",validCD,
+          " | Footprint=",(UseFootprintPriceLevel?"ON":"OFF"),
+          " | RequireSweep=",(RequireLiquiditySweep?"ON":"OFF"),
++         " | KillZoneFilter=",(UseKillZoneFilter?"ON":"OFF"),
++         " | London=",(UseLondonKillZone?"ON":"OFF"),
++         " | NewYork=",(UseNewYorkKillZone?"ON":"OFF"),
+          " | EntryModel=",(int)EntryModel);
