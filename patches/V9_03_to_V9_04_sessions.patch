@@ -1,0 +1,186 @@
+--- /mnt/data/LuxAMR_ClusterDelta_OrderFlow_Pro_V9_3_DIAGNOSTIC.mq5	2026-08-26 13:15:34.274681117 +0000
++++ /mnt/data/LuxAMR_ClusterDelta_OrderFlow_Pro_V9_4_SESSIONS.mq5	2026-08-26 13:16:54.346114481 +0000
+@@ -1,5 +1,5 @@
+ //+------------------------------------------------------------------+
+-//|        LuxAMR ClusterDelta OrderFlow Pro V9.03                   |
++//|        LuxAMR ClusterDelta OrderFlow Pro V9.04                   |
+ //|        Copyright 2026, Ameer Al-Qaisi                            |
+ //|                                                                  |
+ //|  Core: ClusterDelta Volume/Delta -> Aggression -> Absorption     |
+@@ -10,7 +10,7 @@
+ //|  copied to MQL5\Indicators and ClusterDelta DLLs in Libraries.   |
+ //+------------------------------------------------------------------+
+ #property copyright "Copyright 2026, Ameer Al-Qaisi"
+-#property version   "9.03"
++#property version   "9.04"
+ #property strict
+ 
+ #include <Trade/Trade.mqh>
+@@ -27,6 +27,28 @@
+ input bool   OnePositionPerSymbol = true;
+ input bool   OneEntryPerSetupBar = true;
+ 
++enum ENUM_SESSION_CLOCK
++{
++   SESSION_CLOCK_BAGHDAD = 0, // UTC+3, independent from broker server time
++   SESSION_CLOCK_SERVER  = 1  // use broker MT5 server time directly
++};
++
++input group "--- Session / Kill Zone Control ---"
++input bool   UseSessionFilter = false;     // false = trade all day
++input ENUM_SESSION_CLOCK SessionClock = SESSION_CLOCK_BAGHDAD;
++input bool   UseLondonSession = true;
++input int    LondonStartHour = 10;
++input int    LondonStartMinute = 0;
++input int    LondonEndHour = 13;
++input int    LondonEndMinute = 0;
++input bool   UseNewYorkSession = true;
++input bool   AutoNewYorkDST = true;
++input int    NYSummerStartHour = 16;       // Baghdad time during US DST
++input int    NYSummerStartMinute = 30;
++input int    NYWinterStartHour = 17;       // Baghdad time outside US DST
++input int    NYWinterStartMinute = 30;
++input int    NewYorkKillZoneMinutes = 60;
++
+ input group "--- ClusterDelta Developer Feed ---"
+ input string CDIndicatorName = "#Volume_Delta_EA_iCustom";
+ input string CD_GMT = "AUTO";
+@@ -136,7 +158,7 @@
+ 
+ SymbolState S[];
+ string gSymbols[];
+-string EA_ORDER_COMMENT = "LuxAMR-CD-OF-Pro-V9.3";
++string EA_ORDER_COMMENT = "LuxAMR-CD-OF-Pro-V9.4";
+ 
+ //====================================================================
+ // HELPERS
+@@ -369,6 +391,95 @@
+    S[idx].lastEntryDiagnosticTime=now;
+ }
+ 
++//====================================================================
++// SESSION / KILL ZONE HELPERS
++// Baghdad is UTC+3 year-round. New York DST uses the US rule:
++// second Sunday in March through first Sunday in November.
++// The session filter blocks NEW entries only; open-position management stays active.
++//====================================================================
++datetime SessionClockNow()
++{
++   if(SessionClock==SESSION_CLOCK_SERVER)
++      return TimeCurrent();
++   return TimeGMT()+3*60*60;
++}
++
++int DayOfWeekForDate(const int year,const int mon,const int day)
++{
++   MqlDateTime d; ZeroMemory(d);
++   d.year=year; d.mon=mon; d.day=day; d.hour=12;
++   datetime t=StructToTime(d);
++   MqlDateTime out; TimeToStruct(t,out);
++   return out.day_of_week; // 0=Sunday
++}
++
++int NthSundayOfMonth(const int year,const int mon,const int nth)
++{
++   int dow1=DayOfWeekForDate(year,mon,1);
++   int firstSunday=1+((7-dow1)%7);
++   return firstSunday+(nth-1)*7;
++}
++
++bool IsNewYorkDSTDate(const datetime sessionNow)
++{
++   if(!AutoNewYorkDST) return true;
++   MqlDateTime d; TimeToStruct(sessionNow,d);
++   int marchSunday=NthSundayOfMonth(d.year,3,2);
++   int novSunday=NthSundayOfMonth(d.year,11,1);
++   if(d.mon<3 || d.mon>11) return false;
++   if(d.mon>3 && d.mon<11) return true;
++   if(d.mon==3) return (d.day>=marchSunday);
++   return (d.day<novSunday);
++}
++
++bool MinuteInWindow(const int nowMin,const int startMin,const int endMin)
++{
++   if(startMin==endMin) return false;
++   if(startMin<endMin) return (nowMin>=startMin && nowMin<endMin);
++   return (nowMin>=startMin || nowMin<endMin); // crosses midnight
++}
++
++bool SessionEntryAllowed(string &sessionName)
++{
++   if(!UseSessionFilter)
++   {
++      sessionName="ALL DAY";
++      return true;
++   }
++
++   datetime now=SessionClockNow();
++   MqlDateTime d; TimeToStruct(now,d);
++   int nowMin=d.hour*60+d.min;
++
++   if(UseLondonSession)
++   {
++      int ls=LondonStartHour*60+LondonStartMinute;
++      int le=LondonEndHour*60+LondonEndMinute;
++      if(MinuteInWindow(nowMin,ls,le))
++      {
++         sessionName="LONDON";
++         return true;
++      }
++   }
++
++   if(UseNewYorkSession)
++   {
++      bool dst=IsNewYorkDSTDate(now);
++      int sh=(dst?NYSummerStartHour:NYWinterStartHour);
++      int sm=(dst?NYSummerStartMinute:NYWinterStartMinute);
++      int ns=sh*60+sm;
++      int ne=(ns+MathMax(1,NewYorkKillZoneMinutes))%(24*60);
++      if(MinuteInWindow(nowMin,ns,ne))
++      {
++         sessionName=(dst?"NEW YORK DST":"NEW YORK WINTER");
++         return true;
++      }
++   }
++
++   sessionName="OUTSIDE SESSION";
++   return false;
++}
++
+ double SpreadPointsNow(const string symbol)
+ {
+    double p=Pt(symbol);
+@@ -903,6 +1014,17 @@
+       return;
+    }
+ 
++   string activeSession="";
++   if(!SessionEntryAllowed(activeSession))
++   {
++      datetime st=SessionClockNow();
++      MqlDateTime sd; TimeToStruct(st,sd);
++      EntryDiag(idx,StringFormat("OUTSIDE ENABLED SESSIONS %02d:%02d | clock=%s",
++                                 sd.hour,sd.min,
++                                 (SessionClock==SESSION_CLOCK_BAGHDAD?"BAGHDAD":"SERVER")));
++      return;
++   }
++
+    double spreadPts=SpreadPointsNow(symbol);
+    if(MaxSpreadPoints>0 && (spreadPts<0 || spreadPts>MaxSpreadPoints))
+    {
+@@ -1445,11 +1567,13 @@
+       return INIT_FAILED;
+    }
+ 
+-   Print("[INIT SUMMARY] LuxAMR V9.03 | TF=",EnumToString(SignalTF),
++   Print("[INIT SUMMARY] LuxAMR V9.04 | TF=",EnumToString(SignalTF),
+          " | symbols=",n," | CD handles=",validCD,
+          " | Footprint=",(UseFootprintPriceLevel?"ON":"OFF"),
+          " | RequireSweep=",(RequireLiquiditySweep?"ON":"OFF"),
+-         " | EntryModel=",(int)EntryModel);
++         " | EntryModel=",(int)EntryModel,
++         " | SessionFilter=",(UseSessionFilter?"ON":"OFF"),
++         " | SessionClock=",(SessionClock==SESSION_CLOCK_BAGHDAD?"BAGHDAD":"SERVER"));
+ 
+    return INIT_SUCCEEDED;
+ }
