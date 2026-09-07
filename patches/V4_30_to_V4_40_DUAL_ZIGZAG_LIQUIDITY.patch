@@ -1,0 +1,107 @@
+--- LUX_AMR_Footprint_Analyzer_V4_30_CFD_EXEC_FUTURES_FP.mq5
++++ LUX_AMR_Footprint_Analyzer_V4_40_DUAL_ZIGZAG_LIQUIDITY_CFD_MNQ.mq5
+@@ -6,8 +6,8 @@
+ #property strict
+ #include <Trade/Trade.mqh>
+ CTrade g_trade;
+-#property version   "4.30"
+-#property description "Dual-feed engine: CFD chart/execution + MNQ futures Footprint. Strict session Major BSL/SSL, M5 EQH/EQL Minor liquidity, Asia/London/NY scoring, paper + optional real CFD execution."
++#property version   "4.40"
++#property description "Dual-feed engine: CFD execution + MNQ Footprint. Dual-ZigZag structural Major/Minor liquidity + session liquidity, swept-state control, Asia/London/NY scoring."
+ 
+ input group "--- ClusterDelta bridge ---"
+ input string InpBridgeName = "#Footprint_Data_for_EA_Bridge_V2_1_STABLE_MNQ";
+@@ -50,6 +50,19 @@
+ input int    InpSessionScanBarsM1 = 4320; // safety scan; levels are filtered to CURRENT trading day only
+ input bool   InpCarryUnsweptAsiaIntoNY = true;
+ 
++input group "--- DUAL ZIGZAG STRUCTURAL LIQUIDITY V2 ---"
++input bool   InpUseDualZigZagLiquidity = true;
++input ENUM_TIMEFRAMES InpMajorStructureTF = PERIOD_M15;
++input int    InpMajorZigZagWing = 3;
++input int    InpMajorLookbackBars = 240;
++input double InpMajorMinProminenceATR = 0.80;
++input ENUM_TIMEFRAMES InpMinorStructureTF = PERIOD_M5;
++input int    InpMinorZigZagWing = 2;
++input int    InpMinorLookbackBars = 180;
++input double InpMinorMinProminenceATR = 0.35;
++input double InpMajorMinorMergeDistance = 2.00;
++input bool   InpPreferNearestActionableLevel = true;
++
+ input group "--- Minor Liquidity: current-session M5 EQH/EQL ---"
+@@ -175,6 +188,7 @@
+ };
+ 
+ LiquidityLevel g_asiaBSL,g_asiaSSL,g_londonBSL,g_londonSSL,g_nyBSL,g_nySSL;
++LiquidityLevel g_structMajorBSL,g_structMajorSSL;
+ LiquidityLevel g_minBSL,g_minSSL;
+@@ -437,6 +451,191 @@
+    if(shift<=wing) return false;
+    double l=iLow(_Symbol,PERIOD_M5,shift); if(l<=0) return false;
+    for(int k=1;k<=wing;k++) if(l>iLow(_Symbol,PERIOD_M5,shift-k) || l>iLow(_Symbol,PERIOD_M5,shift+k)) return false;
++   return true;
++}
++
++// V4.40 adds ATR-filtered dual ZigZag structural detection.
++// Slow M15 structural swings become Major BSL/SSL; fast M5 session-internal swings become Minor BSL/SSL.
++// Minor candidates are rejected when they overlap session/structural Major liquidity.
++// Only unswept levels on the actionable side of current CFD price remain active.
++
++double SimpleATR(const ENUM_TIMEFRAMES tf,const int period);
++bool IsPivotTF(const ENUM_TIMEFRAMES tf,const int shift,const int wing,const bool isHigh);
++double PivotProminence(const ENUM_TIMEFRAMES tf,const int shift,const int wing,const bool isHigh);
++bool NearSessionMajor(const double price);
++bool FindStructuralLevel(const ENUM_TIMEFRAMES tf,const int wing,const int lookback,const double minPromATR,const bool isHigh,const bool major,LiquidityLevel &out,const string prefix);
++void RefreshDualZigZagLiquidity();
++bool FindInternalZigZag(const bool isHigh,const datetime sessionStart,const datetime sessionEnd,LiquidityLevel &out,const string sessionName);
+@@ -619,6 +818,9 @@
+       { LoadSessionLevel(A,true,"ASIA BUY SIDE LIQUIDITY",g_asiaBSL); LoadSessionLevel(A,false,"ASIA SELL SIDE LIQUIDITY",g_asiaSSL); }
+    }
+ 
++   // Structural Major levels are independent from session inheritance.
++   RefreshDualZigZagLiquidity();
++
+    datetime curStart=0,curEnd=0; string curName="OFF SESSION"; int curTD=0;
+@@ -635,8 +837,16 @@
+    if(scanMinor)
+    {
+       g_lastMinorScanM5=m5bar;
+-      if(!g_minBSL.valid) FindEqualPoolM5(true,curStart,curEnd,g_minBSL,curName);
+-      if(!g_minSSL.valid) FindEqualPoolM5(false,curStart,curEnd,g_minSSL,curName);
++      if(!g_minBSL.valid)
++      {
++         if(!FindInternalZigZag(true,curStart,curEnd,g_minBSL,curName))
++            FindEqualPoolM5(true,curStart,curEnd,g_minBSL,curName);
++      }
++      if(!g_minSSL.valid)
++      {
++         if(!FindInternalZigZag(false,curStart,curEnd,g_minSSL,curName))
++            FindEqualPoolM5(false,curStart,curEnd,g_minSSL,curName);
++      }
+    }
+ }
+@@ -671,6 +881,7 @@
+ void DrawLiquidityMap()
+ {
++   DrawOneLiquidity("LUX_STRUCT_MAJOR_BSL",g_structMajorBSL,clrDeepSkyBlue,InpMajorLineWidth+1); DrawOneLiquidity("LUX_STRUCT_MAJOR_SSL",g_structMajorSSL,clrTomato,InpMajorLineWidth+1);
+@@ -681,12 +892,13 @@
+ {
+    datetime nowS=ReferenceSessionNow(); MqlDateTime d; TimeToStruct(nowS,d);
+    string x=StringFormat("\n--- EXACT TODAY SESSION LIQUIDITY | CURRENT: %s | SessionClock %04d.%02d.%02d %02d:%02d ---\n",g_currentSession,d.year,d.mon,d.day,d.hour,d.min);
++   x += "STRUCTURAL MAJOR: "+LevelText(g_structMajorBSL)+" | "+LevelText(g_structMajorSSL)+"\n";
+@@ -859,7 +1071,7 @@
+-   out += "LUX-AMR V4.30 | CFD LIQUIDITY/EXECUTION + MNQ FUTURES FOOTPRINT\n";
++   out += "LUX-AMR V4.40 | DUAL-ZIGZAG LIQUIDITY + CFD EXECUTION + MNQ FUTURES FOOTPRINT\n";
+@@ -904,6 +1116,8 @@
+    if(g_minSSL.valid && LevelNearOrInteracted(g_minSSL,false,b))
+    { double d=MathAbs(b.close-g_minSSL.price); if(d<best){best=d;level=g_minSSL.price;label="MINOR SSL";found=true;} }
++   if(g_structMajorSSL.valid && LevelNearOrInteracted(g_structMajorSSL,false,b))
++   { double d=MathAbs(b.close-g_structMajorSSL.price); if(d<best){best=d;level=g_structMajorSSL.price;label="MAJOR STRUCTURAL SSL";found=true;} }
+@@ -918,6 +1132,8 @@
+    if(g_minBSL.valid && LevelNearOrInteracted(g_minBSL,true,b))
+    { double d=MathAbs(b.close-g_minBSL.price); if(d<best){best=d;level=g_minBSL.price;label="MINOR BSL";found=true;} }
++   if(g_structMajorBSL.valid && LevelNearOrInteracted(g_structMajorBSL,true,b))
++   { double d=MathAbs(b.close-g_structMajorBSL.price); if(d<best){best=d;level=g_structMajorBSL.price;label="MAJOR STRUCTURAL BSL";found=true;} }
+@@ -1222,7 +1438,7 @@
+-   Print("LUX-AMR V4.30 DUAL FEED READY | CFD chart/execution=",_Symbol," | Footprint=MNQ futures via attached bridge | BarsCalculated=",BarsCalculated(g_fp)," | Paper=",(InpPaperTradingEnabled?"ON":"OFF")," | Real CFD=",(InpEnableRealCFDTrading?"ON":"OFF"));
++   Print("LUX-AMR V4.40 DUAL-ZIGZAG READY | CFD chart/execution=",_Symbol," | Footprint=MNQ futures via attached bridge | BarsCalculated=",BarsCalculated(g_fp)," | Paper=",(InpPaperTradingEnabled?"ON":"OFF")," | Real CFD=",(InpEnableRealCFDTrading?"ON":"OFF"));
